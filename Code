@@ -1,0 +1,781 @@
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local SoundService = game:GetService("SoundService")
+local TweenService = game:GetService("TweenService")
+
+local LP = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+local PlayerGui = LP:WaitForChild("PlayerGui")
+
+-- v37: remove the hub left by an earlier run, otherwise the OLD ui stays on screen
+do
+	local env = (getgenv and getgenv()) or _G
+
+	if type(env.__XevrionHubCleanup) == "function" then
+		pcall(env.__XevrionHubCleanup)
+	end
+
+	for _, name in ipairs({ "DroneBombSystem", "XEVRION_HUB", "DroneLockReticle", "DroneSpeedFx", "DroneNoSignal", "DroneSwarmFx", "DroneCinemaBars", "XEVRION_VERIFY" }) do
+		local old = PlayerGui:FindFirstChild(name)
+
+		if old then
+			pcall(function()
+				old:Destroy()
+			end)
+		end
+	end
+end
+
+local K = {
+	SPEED = 350,
+	MIN_SPEED = 50,
+	MAX_SPEED = 1500,
+	SPEED_STEP = 50,
+
+	CAMERA_HEIGHT = 6,
+	CAMERA_FOLLOW = 14,
+	CAMERA_SENSITIVITY = 0.0035,
+	MOUSE_SENSITIVITY = 0.0025,
+	CAMERA_SMOOTHING = 40,
+	LOCK_SMOOTHING = 9,
+	IMPACT_DIST = 6,
+	RADAR_SIZE = 170,
+	RADAR_RATE = 0.2,
+	SWEEP_SPEED = 120,
+	BLIP_FADE = 1.5,
+	TRAIL_COUNT = 5,
+	TRAIL_STEP = 4,
+	HUD_RATE = 1 / 15,
+	MAX_PITCH = math.rad(85),
+
+	MENU_W = 560,
+	MENU_H = 315,
+	MAX_MENU_BASE_SCALE = 0.8,
+
+	MIN_LAYOUT_SCALE = 0.5,
+	MAX_LAYOUT_SCALE = 1.6,
+	SCALE_STEP = 0.05,
+}
+
+local DEFAULT_SCALE = {
+	toggle = 1,
+	menu = 1,
+	telemetry = 0.8,
+	heading = 0.85,
+	speedTape = 0.85,
+	altTape = 0.85,
+	radar = 0.8,
+	bottom = 0.85,
+	pad = 0.8,
+	eject = 0.85,
+	targetInfo = 1,
+	next = 0.85,
+	swarm = 0.85,
+}
+
+local Store = {
+	KEY = "DroneHUDLayout_v1",
+	FILE = "DroneHUD_Layout_v2.json",
+	dirty = false,
+	queued = false,
+}
+local InfoCard = {}
+
+local Cfg = {
+	camTilt = true,
+	camTiltAmt = 20,
+	sndMaster = 100,
+	sndUI = 100,
+	sndEngine = 100,
+	sndFx = 100,
+	sndMute = false,
+
+	friendCheck = true,
+	fov = 70,
+	camDist = 25,
+	speedFx = true,
+	noSignal = true,
+	sens = 100,
+	boost = 200,
+	lang = "EN",
+	radarRange = 800,
+	friends = {},
+	friendAsked = {},
+
+	swarmMax = 8,
+	swarmScatter = 3,
+	swarmSpeed = 300,
+	swarmHeight = 10,
+	swarmRadius = 8,
+	swarmOrbit = 90,
+	swarmSpread = 40,
+	swarmCollapsed = false,
+
+	tgtDist = 30,
+	tgtOrbit = 90,
+	tgtDelay = 0,
+
+	tnRadius = 35,
+	tnHeight = 35,
+	tnSpeed = 180,
+	tnDelay = 0,
+
+	tgtHeight = 4,
+	tnLift = 0,
+	spinPower = 1500,
+
+	scTime = 3,
+	scDist = 60,
+	scSpin = 360,
+	scSpeed = 300,
+
+	nHeight = 80,
+	nGap = 1,
+
+	lnSpace = 6,
+	lnHeight = 10,
+	lnRise = 24,
+	lnSpeed = 350,
+	lnGap = 0.2,
+	lnCurve = 4,
+
+	cinema = true,
+
+	lagLevel = 0,
+	autoLag = false,
+	fxId = "classic",
+	fxSize = 100,
+	fxTime = 100,
+	fxColor = 0,
+	skinId = "original",
+	skinCustom = "",
+
+	sndPack = "auto",
+	sndVol = 100,
+	sndCustom = "",
+	shake = 100,
+	slowmo = 0,
+	trailId = "none",
+	trailSize = 100,
+	swarmFx = 0,
+	cineStyle = "auto",
+	cineBars = true,
+	cineShake = 100,
+	cineDist = 100,
+}
+
+local FX = {
+	RADAR_RANGES = { 400, 800, 1500 },
+	STATIC_SOUND_ID = "",
+	speedK = 0,
+	lt = 0,
+	aim = nil,
+	origFov = 70,
+	nsBusy = false,
+	linesOn = false,
+	setters = {},
+	togglers = {},
+	binds = {},
+	boostUntil = 0,
+	boostReadyAt = 0,
+	boostTime = 2,
+	boostCooldown = 5,
+	boostText = "",
+	statusActive = false,
+
+	hitT = nil,
+	hitAway = Vector3.new(0, 1, 0),
+	autoAtk = false,
+	lastBombPos = nil,
+	hitContact = 0.3,
+	hitRetreat = 0.4,
+}
+
+FX.conns = {}
+FX.dead = false
+
+-- ============================================================
+-- SOUND core (volume multipliers used by every sound of the script)
+-- ============================================================
+FX.SND = {}
+
+function FX.SND.mul(kind)
+	if Cfg.sndMute then
+		return 0
+	end
+
+	return (Cfg.sndMaster / 100) * ((Cfg["snd" .. kind] or 100) / 100)
+end
+
+-- ============================================================
+-- KEYBINDS core (PC players can rebind from the KEYBINDS menu)
+-- ============================================================
+FX.KB = {
+	ORDER = {
+		"toggleDrone", "forward", "backward", "left", "right", "speedDown", "speedUp",
+		"boost", "lock", "cycle", "radar", "swarmAdd", "swarmLaunch",
+	},
+	DEFAULT = {
+		toggleDrone = Enum.KeyCode.F,
+		forward = Enum.KeyCode.W,
+		backward = Enum.KeyCode.S,
+		left = Enum.KeyCode.A,
+		right = Enum.KeyCode.D,
+		speedDown = Enum.KeyCode.Q,
+		speedUp = Enum.KeyCode.E,
+		boost = Enum.KeyCode.B,
+		lock = Enum.KeyCode.L,
+		cycle = Enum.KeyCode.T,
+		radar = Enum.KeyCode.R,
+		swarmAdd = Enum.KeyCode.V,
+		swarmLaunch = Enum.KeyCode.G,
+	},
+	RESERVED = {
+		[Enum.KeyCode.Tab] = true,
+		[Enum.KeyCode.Slash] = true,
+		[Enum.KeyCode.Backquote] = true,
+		[Enum.KeyCode.F9] = true,
+		[Enum.KeyCode.Escape] = true,
+	},
+	NAMES = {
+		Return = "ENTER", Space = "SPACE", LeftShift = "L-SHIFT", RightShift = "R-SHIFT",
+		LeftControl = "L-CTRL", RightControl = "R-CTRL", LeftAlt = "L-ALT", RightAlt = "R-ALT",
+		Backspace = "BACKSPACE", Delete = "DEL", Insert = "INS", Home = "HOME", End = "END",
+		PageUp = "PG UP", PageDown = "PG DN", Up = "UP", Down = "DOWN", Left = "LEFT", Right = "RIGHT",
+		Zero = "0", One = "1", Two = "2", Three = "3", Four = "4",
+		Five = "5", Six = "6", Seven = "7", Eight = "8", Nine = "9",
+		Minus = "-", Equals = "=", LeftBracket = "[", RightBracket = "]", Semicolon = ";",
+		Quote = "'", Comma = ",", Period = ".", BackSlash = "\\", CapsLock = "CAPS",
+	},
+	cur = {},
+	capture = nil,
+	lastFinish = -10,
+}
+
+do
+	local KB = FX.KB
+
+	for action, code in pairs(KB.DEFAULT) do
+		KB.cur[action] = code
+	end
+
+	function KB.is(action, key)
+		return key ~= Enum.KeyCode.Unknown and KB.cur[action] == key
+	end
+
+	-- true while a key is being rebound (blocks gameplay hotkeys)
+	function KB.locked()
+		return KB.capture ~= nil or (os.clock() - KB.lastFinish) < 0.25
+	end
+
+	function KB.label(key)
+		if not key or key == Enum.KeyCode.Unknown then
+			return "-"
+		end
+
+		local name = key.Name
+
+		if KB.NAMES[name] then
+			return KB.NAMES[name]
+		end
+
+		local pad = string.match(name, "^Keypad(.+)$")
+
+		if pad then
+			return "NUM " .. (KB.NAMES[pad] or string.upper(pad))
+		end
+
+		return string.upper(name)
+	end
+
+	function KB.touch()
+		if KB.onChange then
+			pcall(KB.onChange)
+		end
+	end
+
+	-- returns ok, swappedWithAction
+	function KB.assign(action, key)
+		if KB.RESERVED[key] or key == Enum.KeyCode.Unknown then
+			return false
+		end
+
+		local old = KB.cur[action]
+
+		if old == key then
+			return true
+		end
+
+		local other = nil
+
+		for _, a in ipairs(KB.ORDER) do
+			if a ~= action and KB.cur[a] == key then
+				other = a
+				break
+			end
+		end
+
+		KB.cur[action] = key
+
+		if other then
+			KB.cur[other] = old
+		end
+
+		KB.touch()
+
+		return true, other
+	end
+
+	function KB.reset(action)
+		return KB.assign(action, KB.DEFAULT[action])
+	end
+
+	function KB.resetAll()
+		for action, code in pairs(KB.DEFAULT) do
+			KB.cur[action] = code
+		end
+
+		KB.touch()
+	end
+
+	function KB.cancel()
+		KB.capture = nil
+	end
+
+	function KB.serialize()
+		local t = {}
+
+		for _, a in ipairs(KB.ORDER) do
+			t[a] = KB.cur[a].Name
+		end
+
+		return t
+	end
+
+	function KB.load(t)
+		if type(t) ~= "table" then
+			return
+		end
+
+		local used, new = {}, {}
+
+		for _, a in ipairs(KB.ORDER) do
+			local nm = t[a]
+
+			if type(nm) == "string" then
+				local ok, key = pcall(function()
+					return Enum.KeyCode[nm]
+				end)
+
+				if ok and key and key ~= Enum.KeyCode.Unknown and not KB.RESERVED[key] and not used[key] then
+					new[a] = key
+					used[key] = true
+				end
+			end
+		end
+
+		for _, a in ipairs(KB.ORDER) do
+			if not new[a] then
+				local d = KB.DEFAULT[a]
+
+				if not used[d] then
+					new[a] = d
+					used[d] = true
+				else
+					new[a] = Enum.KeyCode.Unknown
+				end
+			end
+		end
+
+		KB.cur = new
+	end
+end
+
+function FX.conn(sig, fn)
+	local c = sig:Connect(function(...)
+		if FX.dead then
+			return
+		end
+
+		return fn(...)
+	end)
+
+	table.insert(FX.conns, c)
+
+	return c
+end
+
+local SW = {
+	bombs = {}, angle = 0, lockOn = false, lockRoot = nil, msgUntil = 0,
+	mode = "swarm",
+	wantMode = "swarm",
+	spinT0 = 0,
+	spinDur = 3,
+	spinUntil = nil,
+	gapUntil = 0,
+	listBtns = {},
+	lineOn = false,
+	lineCur = nil,
+	lineNextAt = 0,
+	lineSeq = 0,
+	lineAnchor = nil,
+}
+
+FX.V2 = {
+	on = false,
+	center = nil,
+	sats = {},
+	fin = {},
+	flying = false,
+	slowT0 = nil,
+}
+
+function FX.V2.satParts()
+	local list = {}
+
+	for _, s in ipairs(FX.V2.sats) do
+		table.insert(list, s.part)
+	end
+
+	for _, s in ipairs(FX.V2.fin) do
+		table.insert(list, s.part)
+	end
+
+	return list
+end
+
+FX.STR = {
+	EN = {
+		title = "XEVRION HUB",
+		subtitle = "FPV BOMB SYSTEM  •  drag me",
+		standby = "STANDBY",
+		active = "ACTIVE",
+		sec_target = "TARGET",
+		sec_flight = "FLIGHT",
+		sec_lockfilter = "LOCK FILTER",
+		sec_camera = "CAMERA",
+		sec_language = "LANGUAGE",
+		sec_verify = "VERIFICATION",
+		btn_reverify = "RE-VERIFY NOW",
+		btn_bomb = "💣 SELECT BOMB",
+		btn_bomb_ok = "💣 BOMB SELECTED",
+		btn_bomb_none = "💣 NO BOMB FOUND",
+		btn_drone_off = "🚁 DRONE: OFF",
+		btn_drone_on = "🚁 DRONE: ON",
+		btn_drone_nobomb = "🚁 NO BOMB SELECTED",
+		btn_edit = "🛠 EDIT HUD",
+		pk_title = "BOMB PICKER",
+		pk_hint = "Aim the dot at a bomb, then tap SELECT BOMB.",
+		pk_hint2 = "Aim the dot at a bomb, then tap ADD.",
+		pk_menu = "MENU",
+		speed = "SPEED",
+		tg_friend = "FRIEND CHECK",
+		tg_speedfx = "SPEED FX",
+		tg_nosignal = "NO SIGNAL",
+		st_fov = "FOV",
+		st_camdist = "CAMERA DISTANCE",
+		st_sens = "CAMERA SENSITIVITY",
+		hint = "F Drone  •  L Lock  •  T Next  •  B Boost  •  R Radar\nQ/E Speed  •  WASD Move\nSwipe / hold RMB to look\nSwarm / Orbit / Tornado / Scatter: V Add  •  G Launch / Attack",
+		m_noother = "NO OTHER TARGET",
+		m_switched = "TARGET SWITCHED",
+		m_notarget = "NO TARGET",
+		m_locked = "TARGET LOCKED",
+		m_lockbroken = "LOCK BROKEN",
+		m_targetlost = "TARGET LOST",
+		m_link = "DRONE LINK ESTABLISHED",
+		m_radar = "RADAR RANGE",
+		m_boost = "BOOST!",
+		m_boost_cd = "BOOST NOT READY",
+		lock_lbl = "LOCK",
+		tgt_behind = "TGT BEHIND",
+		rng = "RNG",
+		eject = "EJECT",
+		next = "NEXT ▶",
+		boost = "BOOST",
+		st_boost = "BOOST POWER",
+		lock_on = "LOCK: ON",
+		lock_off = "LOCK: OFF",
+		ns_title = "NO SIGNAL",
+		ns_sub = "VIDEO LINK LOST",
+		ns_a = "[!] LINK ERROR",
+		ns_b = "RECONNECTING...",
+		ed_title = "UI EDITOR",
+		ed_hint = "Drag to move  •  tap to select  •  auto-saved",
+		ed_select = "TAP A BOX TO SELECT",
+		ed_size = "SIZE",
+		ed_reset = "RESET",
+		ed_resetall = "RESET ALL",
+		ed_done = "DONE",
+		el_toggle = "TOGGLE",
+		el_menu = "MENU",
+		el_heading = "HEADING",
+		el_telemetry = "TELEMETRY",
+		el_speedTape = "SPEED TAPE",
+		el_altTape = "ALTITUDE",
+		el_eject = "EJECT",
+		el_bottom = "SPEED / LOCK",
+		el_next = "NEXT TARGET",
+		el_pad = "DIRECTION PAD",
+		el_radar = "RADAR",
+		el_targetInfo = "TARGET INFO",
+		el_boost = "BOOST",
+		sec_swarm = "SWARM STRIKE",
+		btn_swarm_add = "💣 ADD SWARM BOMB",
+		btn_swarm_clear = "🗑 CLEAR SWARM",
+		st_swarm_max = "MAX BOMBS",
+		st_swarm_scatter = "SCATTER TIME",
+		st_swarm_spread = "SPREAD RADIUS",
+		st_swarm_speed = "SWARM SPEED",
+		st_swarm_height = "ORBIT HEIGHT",
+		st_swarm_radius = "ORBIT RADIUS",
+		st_swarm_orbit = "ORBIT SPEED",
+		sw_title = "SWARM",
+		sw_add = "ADD +",
+		sw_clear = "CLEAR",
+		sw_launch = "🚀 LAUNCH",
+		sw_orbit = "ORBIT",
+		sw_launched = "LAUNCHED",
+		sw_tgt = "TGT",
+		sw_added = "BOMB ADDED",
+		sw_full = "SWARM FULL",
+		sw_empty = "NO BOMBS IN ORBIT",
+		sw_go = "SWARM LAUNCHED",
+		sw_hit = "TARGET HIT",
+		sw_back = "TARGET LOST - RETURNING",
+		sw_recall = "SWARM RECALLED",
+		sw_cleared = "SWARM CLEARED",
+		el_swarm = "SWARM PANEL",
+		tab_drone = "DRONE",
+		tab_drone2 = "DRONE V2",
+		v2_ready = "💣 5/5 READY",
+		v2_cleared = "💣 SELECTION CLEARED",
+		v2_dup = "💣 ALREADY SELECTED",
+		v2_launch = "LAUNCHING UP...",
+		v2_ctrl = "CONTROL READY",
+		tab_swarm = "SWARM",
+		tab_orbit = "ORBIT",
+		sec_orbit = "ORBIT TARGET",
+		sec_orbit_pick = "PICK TARGET",
+		btn_orbit_attack = "💥 ATTACK",
+		btn_orbit_refresh = "🔄 REFRESH PLAYERS",
+		st_tgt_dist = "ORBIT DISTANCE",
+		st_tgt_orbit = "ORBIT SPEED",
+		st_tgt_delay = "ATTACK DELAY",
+		or_none = "NO PLAYERS FOUND",
+		or_set = "TARGET SELECTED",
+		or_pick = "PICK A TARGET FIRST",
+		or_spin = "SPINNING UP...",
+		or_busy = "SWARM BUSY - WAIT",
+		tab_tornado = "TORNADO",
+		sec_tornado = "TORNADO",
+		st_tn_radius = "TORNADO WIDTH",
+		st_tn_height = "TORNADO HEIGHT",
+		st_tn_speed = "TORNADO SPEED",
+		st_tn_delay = "ATTACK DELAY",
+		st_spin = "SPIN POWER",
+		tab_scatter = "SCATTER",
+		sec_scatter = "SCATTER STRIKE",
+		st_sc_time = "SCATTER TIME",
+		st_sc_dist = "SCATTER DISTANCE",
+		st_sc_spin = "SCATTER SPIN",
+		st_sc_speed = "ATTACK SPEED",
+		sc_go = "SCATTER LAUNCHED",
+		sc_retry = "NOT EXPLODED - HIT AGAIN",
+		sc_nolock = "SCATTER = RANDOM TARGETS",
+		sc_random = "RANDOM",
+		sc_lost = "TARGET LOST - NEW TARGET",
+		st_n_height = "DIVE HEIGHT",
+		st_n_gap = "BOMB INTERVAL",
+		tg_cinema = "CINEMATIC CAM",
+		tab_settings = "⚙ SETTINGS",
+		tab_visual = "🎨 VISUAL",
+		sec_antilag = "ANTI-LAG",
+		st_lag = "ANTI-LAG LEVEL",
+		tg_autolag = "AUTO ANTI-LAG",
+		lag_hint = "OFF = best graphics.\nLOW = no shadows / post effects.\nMEDIUM = + low quality, no map particles.\nHIGH = + plain materials, max FPS.\nAUTO raises the level when FPS stays low.",
+		sec_skin = "BOMB TEXTURE PACK",
+		sec_skin_custom = "CUSTOM TEXTURE ID (numbers only)",
+		btn_skin_apply = "APPLY TO BOMBS",
+		skin_hint = "The pack is put on the bomb you select or add. Only you can see it.",
+		sec_fx = "EXPLOSION EFFECT",
+		st_fx_size = "EXPLOSION SIZE",
+		st_fx_time = "EXPLOSION DURATION",
+		st_fx_color = "EXPLOSION COLOR",
+		btn_fx_preview = "▶ PREVIEW EXPLOSION",
+		fx_hint = "Visual only (client side). Other players see the normal game explosion.",
+		tab_fx = "💥 FX",
+		tab_cinema = "🎬 CINEMA",
+		sec_sound = "EXPLOSION SOUND",
+		sec_sound_custom = "CUSTOM SOUND ID (numbers only)",
+		st_snd_vol = "SOUND VOLUME",
+		btn_snd_test = "▶ TEST SOUND",
+		snd_hint = "AUTO picks a sound that fits each effect. CLASSIC keeps the normal game sound. Tap a pack to hear it.",
+		sec_trail = "BOMB TRAIL",
+		st_trail_size = "TRAIL SIZE",
+		trail_hint = "The trail is put on the bomb you select or add. Only you can see it.",
+		sec_impact = "IMPACT",
+		st_shake = "CAMERA SHAKE",
+		st_slow = "SLOW MOTION",
+		impact_hint = "SLOW MOTION slows the explosion visuals and sound and zooms the camera in. The cinematic camera holds longer too. The game itself cannot be slowed down.",
+		st_swarmfx = "SWARM EFFECT MODE",
+		swarmfx_hint = "SAME = the effect you chose. RANDOM EACH = every swarm bomb gets its own random effect. CYCLE = the effects one after another.",
+		sec_cinema = "CINEMATIC CAMERA",
+		sec_cine_style = "CAMERA STYLE",
+		tg_cinebars = "BLACK BARS",
+		st_cine_shake = "IMPACT SHAKE",
+		st_cine_dist = "SHOT DISTANCE",
+		cine_hint = "The cinematic camera works in the SWARM / ORBIT / TORNADO / SCATTER tabs (not the drone). It starts when the bombs launch. RANDOM picks a new style for every bomb.",
+	},
+	ID = {
+		title = "XEVRION HUB",
+		subtitle = "BOM FPV  •  geser aku",
+		standby = "SIAGA",
+		active = "AKTIF",
+		sec_target = "TARGET",
+		sec_flight = "TERBANG",
+		sec_lockfilter = "FILTER KUNCI",
+		sec_camera = "KAMERA",
+		sec_language = "BAHASA",
+		sec_verify = "VERIFIKASI",
+		btn_reverify = "VERIFIKASI ULANG",
+		btn_bomb = "💣 PILIH BOM",
+		btn_bomb_ok = "💣 BOM DIPILIH",
+		btn_bomb_none = "💣 BOM TIDAK ADA",
+		btn_drone_off = "🚁 DRONE: MATI",
+		btn_drone_on = "🚁 DRONE: NYALA",
+		btn_drone_nobomb = "🚁 BELUM PILIH BOM",
+		btn_edit = "🛠 ATUR HUD",
+		pk_title = "PILIH BOM",
+		pk_hint = "Arahkan titik ke bom, lalu tekan PILIH BOM.",
+		pk_hint2 = "Arahkan titik ke bom, lalu tekan TAMBAH.",
+		pk_menu = "MENU",
+		speed = "KECEPATAN",
+		tg_friend = "CEK TEMAN",
+		tg_speedfx = "EFEK KECEPATAN",
+		tg_nosignal = "TANPA SINYAL",
+		st_fov = "FOV",
+		st_camdist = "JARAK KAMERA",
+		st_sens = "SENSITIVITAS KAMERA",
+		hint = "F Drone  •  L Kunci  •  T Berikut  •  B Boost  •  R Radar\nQ/E Kecepatan  •  WASD Gerak\nGeser layar / tahan klik kanan untuk melihat\nSwarm / Orbit / Tornado / Sebar: V Tambah  •  G Luncurkan / Serang",
+		m_noother = "TIDAK ADA TARGET LAIN",
+		m_switched = "TARGET DIGANTI",
+		m_notarget = "TIDAK ADA TARGET",
+		m_locked = "TARGET TERKUNCI",
+		m_lockbroken = "KUNCI PUTUS",
+		m_targetlost = "TARGET HILANG",
+		m_link = "KONEKSI DRONE TERHUBUNG",
+		m_radar = "JANGKAUAN RADAR",
+		m_boost = "BOOST!",
+		m_boost_cd = "BOOST BELUM SIAP",
+		lock_lbl = "KUNCI",
+		tgt_behind = "TARGET DI BELAKANG",
+		rng = "JRK",
+		eject = "KELUAR",
+		next = "BERIKUT ▶",
+		boost = "BOOST",
+		st_boost = "KEKUATAN BOOST",
+		lock_on = "KUNCI: NYALA",
+		lock_off = "KUNCI: MATI",
+		ns_title = "TANPA SINYAL",
+		ns_sub = "KONEKSI VIDEO TERPUTUS",
+		ns_a = "[!] ERROR KONEKSI",
+		ns_b = "MENYAMBUNG ULANG...",
+		ed_title = "EDITOR UI",
+		ed_hint = "Geser untuk pindah  •  tap untuk pilih  •  tersimpan otomatis",
+		ed_select = "TAP KOTAK UNTUK MEMILIH",
+		ed_size = "UKURAN",
+		ed_reset = "ULANG",
+		ed_resetall = "ULANG SEMUA",
+		ed_done = "SELESAI",
+		el_toggle = "TOMBOL BUKA",
+		el_menu = "MENU",
+		el_heading = "ARAH",
+		el_telemetry = "TELEMETRI",
+		el_speedTape = "PITA KECEPATAN",
+		el_altTape = "KETINGGIAN",
+		el_eject = "KELUAR",
+		el_bottom = "KECEPATAN / KUNCI",
+		el_next = "TARGET BERIKUT",
+		el_pad = "PAD ARAH",
+		el_radar = "RADAR",
+		el_targetInfo = "INFO TARGET",
+		el_boost = "BOOST",
+		sec_swarm = "SWARM STRIKE",
+		btn_swarm_add = "💣 TAMBAH BOM SWARM",
+		btn_swarm_clear = "🗑 KOSONGKAN SWARM",
+		st_swarm_max = "MAKS BOM",
+		st_swarm_scatter = "WAKTU PENCAR",
+		st_swarm_spread = "RADIUS PENCAR",
+		st_swarm_speed = "KECEPATAN SWARM",
+		st_swarm_height = "TINGGI ORBIT",
+		st_swarm_radius = "RADIUS ORBIT",
+		st_swarm_orbit = "KECEPATAN ORBIT",
+		sw_title = "SWARM",
+		sw_add = "TAMBAH +",
+		sw_clear = "HAPUS",
+		sw_launch = "🚀 LUNCURKAN",
+		sw_orbit = "ORBIT",
+		sw_launched = "MELUNCUR",
+		sw_tgt = "TGT",
+		sw_added = "BOM DITAMBAH",
+		sw_full = "SWARM PENUH",
+		sw_empty = "TIDAK ADA BOM DI ORBIT",
+		sw_go = "SWARM DILUNCURKAN",
+		sw_hit = "TARGET KENA",
+		sw_back = "TARGET HILANG - KEMBALI",
+		sw_recall = "SWARM DITARIK KEMBALI",
+		sw_cleared = "SWARM DIKOSONGKAN",
+		el_swarm = "PANEL SWARM",
+		tab_drone = "DRONE",
+		tab_drone2 = "DRONE V2",
+		v2_ready = "💣 5/5 SIAP",
+		v2_cleared = "💣 PILIHAN DIHAPUS",
+		v2_dup = "💣 SUDAH DIPILIH",
+		v2_launch = "MELUNCUR KE ATAS...",
+		v2_ctrl = "KONTROL SIAP",
+		tab_swarm = "SWARM",
+		tab_orbit = "ORBIT",
+		sec_orbit = "ORBIT TARGET",
+		sec_orbit_pick = "PILIH TARGET",
+		btn_orbit_attack = "💥 SERANG",
+		btn_orbit_refresh = "🔄 MUAT ULANG PEMAIN",
+		st_tgt_dist = "JARAK ORBIT",
+		st_tgt_orbit = "KECEPATAN ORBIT",
+		st_tgt_delay = "JEDA SERANG",
+		or_none = "PEMAIN TIDAK ADA",
+		or_set = "TARGET DIPILIH",
+		or_pick = "PILIH TARGET DULU",
+		or_spin = "MEMUTAR CEPAT...",
+		or_busy = "SWARM SEDANG JALAN",
+		tab_tornado = "TORNADO",
+		sec_tornado = "TORNADO",
+		st_tn_radius = "LEBAR TORNADO",
+		st_tn_height = "TINGGI TORNADO",
+		st_tn_speed = "KECEPATAN TORNADO",
+		st_tn_delay = "JEDA SERANG",
+		st_spin = "KEKUATAN PUTAR",
+		tab_scatter = "SEBAR",
+		sec_scatter = "SERANGAN SEBAR",
+		st_sc_time = "WAKTU SEBAR",
+		st_sc_dist = "JARAK SEBAR",
+		st_sc_spin = "PUTARAN SEBAR",
+		st_sc_speed = "KECEPATAN SERANG",
+		sc_go = "BOM DISEBAR",
+		sc_retry = "BELUM MELEDAK - HANTAM LAGI",
+		sc_nolock = "SEBAR = TARGET ACAK",
+		sc_random = "ACAK",
+		sc_lost = "TARGET HILANG - TARGET BARU",
+		st_n_height = "TINGGI TERBANG",
+		st_n_gap = "JEDA ANTAR BOM",
+		tg_cinema = "KAMERA SINEMATIK",
+		tab_settings = "⚙ PENGATURAN",
+		tab_visual = "🎨 VISUAL",
+		sec_antilag = "ANTI-LAG",
+		st_lag = "LEVEL ANTI-LAG",
+		tg_autolag = "ANTI-LAG OTOMATIS",
+		lag_hint = "MATI = grafik terbaik.\nRINGAN = tanpa bayangan / efek layar.\nSEDANG = + kualitas rendah, tanpa partikel map.\nTINGGI = + material polos, FPS maksimal.\nOTOMATIS menaikkan level saat FPS terus rendah.",
+		sec_skin = "TEKSTUR BOM",
+		sec_skin_custom = "ID TEKSTUR SENDIRI (angka saja)",
+		btn_skin_apply = "PASANG KE BOM",
+		skin_hint = "Tekstur dipasang ke bom yang kamu pilih atau tambahkan. Hanya kamu yan
